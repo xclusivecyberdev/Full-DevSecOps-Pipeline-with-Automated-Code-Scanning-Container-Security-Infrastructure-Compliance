@@ -1,0 +1,114 @@
+# Checkov IaC Security Configuration
+# https://www.checkov.io/2.Basics/CLI%20Command%20Reference.html
+
+# Frameworks to scan
+framework:
+  - terraform
+  - kubernetes
+  - dockerfile
+  - secrets
+  - cloudformation
+  - arm
+  - github_configuration
+  - gitlab_configuration
+
+# Directories to skip
+skip-path:
+  - .git
+  - .terraform
+  - node_modules
+  - .venv
+  - venv
+  - __pycache__
+
+# Specific checks to skip (use check IDs)
+skip-check:
+  # Skip some noisy checks
+  - CKV_DOCKER_2  # Ensure that HEALTHCHECK instructions exist
+  - CKV_DOCKER_3  # Ensure that a user for the container has been created
+
+# Specific checks to run (leave empty to run all)
+check: []
+
+# Compact output
+compact: false
+
+# Suppress specific findings
+quiet: false
+
+# Output format: cli, json, junitxml, github_failed_only, sarif
+output: json
+
+# Severity filter: CRITICAL, HIGH, MEDIUM, LOW
+# Only fail on these severities
+soft-fail-on:
+  - LOW
+  - MEDIUM
+
+hard-fail-on:
+  - CRITICAL
+  - HIGH
+
+# Download external Terraform modules
+download-external-modules: true
+
+# Use custom policies (if available)
+external-checks-dir: []
+
+# Terraform-specific settings
+evaluate-variables: true
+
+# Enable/disable specific frameworks
+disabled-frameworks: []
+
+# Policy metadata
+policy-metadata:
+  category: security
+  guidelines: CIS, NIST, PCI-DSS, HIPAA
+
+# Common Terraform security checks to enforce
+# These are automatically included but listed for reference:
+# - CKV_AWS_1: Ensure no hard coded AWS access key and secret key exists
+# - CKV_AWS_2: Ensure ALB protocol is HTTPS
+# - CKV_AWS_3: Ensure all data stored in Aurora is encrypted
+# - CKV_AWS_8: Ensure all data stored in the Launch configuration EBS is encrypted
+# - CKV_AWS_17: Ensure all data stored in RDS is encrypted
+# - CKV_AWS_19: Ensure all data stored in S3 is encrypted
+# - CKV_AWS_20: Ensure S3 bucket has MFA Delete enabled
+# - CKV_AWS_21: Ensure S3 bucket has versioning enabled
+# - CKV_AWS_23: Ensure security group rules do not allow ingress from 0.0.0.0/0 to port 22
+# - CKV_AWS_24: Ensure security group rules do not allow ingress from 0.0.0.0/0 to port 3389
+# - CKV_AWS_33: Ensure KMS key rotation is enabled
+# - CKV_AWS_40: Ensure IAM policies are attached only to groups or roles
+# - CKV_AWS_45: Ensure no hard coded AWS access key and secret key exists in EC2 user data
+# - CKV_AWS_46: Ensure no hard coded AWS access key and secret key exists in Lambda environment variables
+
+# Kubernetes security checks:
+# - CKV_K8S_1: Ensure no processes run as root
+# - CKV_K8S_2: Ensure that containers do not share the host process ID namespace
+# - CKV_K8S_3: Ensure that containers do not share the host IPC namespace
+# - CKV_K8S_4: Ensure that containers do not share the host network namespace
+# - CKV_K8S_5: Ensure that containers do not run with allowPrivilegeEscalation
+# - CKV_K8S_8: Ensure that CPU limits are set
+# - CKV_K8S_9: Ensure that memory limits are set
+# - CKV_K8S_10: Ensure that CPU requests are set
+# - CKV_K8S_11: Ensure that memory requests are set
+# - CKV_K8S_12: Ensure that memory requests and limits are equal
+# - CKV_K8S_13: Ensure that CPU requests and limits are equal
+# - CKV_K8S_14: Ensure that image pull policy is set to Always
+# - CKV_K8S_15: Ensure that image vulnerability scanning is in place
+# - CKV_K8S_16: Ensure that container has a read-only root filesystem
+# - CKV_K8S_17: Ensure that containers do not run with capabilities
+# - CKV_K8S_20: Ensure that containers do not have insecure capabilities
+# - CKV_K8S_21: Ensure that namespace has resource quota
+# - CKV_K8S_22: Ensure that containers use SELinux options
+# - CKV_K8S_23: Ensure that admission control plugin AlwaysPullImages is set
+# - CKV_K8S_25: Ensure that Seccomp profile is set
+# - CKV_K8S_28: Ensure that AppArmor profile is set
+# - CKV_K8S_29: Ensure that Kubernetes API server and kubelet communicate securely
+# - CKV_K8S_30: Ensure that default service account is not used
+# - CKV_K8S_31: Ensure that the admission control plugin SecurityContextDeny is set
+# - CKV_K8S_37: Ensure that Service Account Tokens are only mounted where necessary
+# - CKV_K8S_38: Ensure that Service Account Tokens are not automounted
+# - CKV_K8S_40: Ensure that Tiller (Helm v2) is not deployed
+# - CKV_K8S_43: Ensure that Image Pull Secrets are set

@@ -1,0 +1,80 @@
+{
+  "exclude-categories": [],
+  "exclude-paths": [
+    ".git/**",
+    ".terraform/**",
+    "node_modules/**",
+    ".venv/**",
+    "venv/**",
+    "__pycache__/**",
+    "*.tfstate",
+    "*.tfstate.backup"
+  ],
+  "exclude-queries": [],
+  "exclude-results": [],
+  "exclude-severities": [],
+  "include-queries": [],
+  "input-data": "",
+  "libraries-path": "",
+  "output-name": "kics-report",
+  "output-path": "./kics-results",
+  "payload-path": "",
+  "preview-lines": 3,
+  "queries-path": "",
+  "report-formats": [
+    "json",
+    "sarif",
+    "html"
+  ],
+  "timeout": 60,
+  "type": [
+    "Ansible",
+    "CloudFormation",
+    "Dockerfile",
+    "Kubernetes",
+    "Terraform",
+    "AzureResourceManager",
+    "OpenAPI",
+    "Helm",
+    "DockerCompose",
+    "Crossplane",
+    "Knative",
+    "GoogleDeploymentManager",
+    "Buildah",
+    "Pulumi",
+    "ServerlessFW",
+    "GRPC"
+  ],
+  "cloud-provider": [
+    "aws",
+    "azure",
+    "gcp",
+    "alicloud"
+  ],
+  "fail-on": [
+    "high",
+    "critical"
+  ],
+  "minimal-ui": false,
+  "no-progress": false,
+  "verbose": true,
+  "log-level": "INFO",
+  "log-format": "pretty",
+  "config": "",
+  "exclude-gitignore": true,
+  "include-queries-by-severity": [
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "info"
+  ],
+  "bom": true,
+  "disable-full-descriptions": false,
+  "exclude-type": [],
+  "secrets-regexes-path": "",
+  "platform": [],
+  "terraform-vars-path": "",
+  "query-exec-timeout": 60,
+  "bill-of-materials": true
+}

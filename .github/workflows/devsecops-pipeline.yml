@@ -1,0 +1,737 @@
+name: DevSecOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, 'release/**']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      skip_dast:
+        description: 'Skip DAST scan'
+        required: false
+        default: 'false'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  SECURITY_GATE_ENABLED: true
+  MAX_CRITICAL_VULNS: 0
+  MAX_HIGH_VULNS: 5
+
+jobs:
+  # ==========================================
+  # STAGE 1: Code Checkout & Setup
+  # ==========================================
+  checkout:
+    name: 📦 Checkout & Setup
+    runs-on: ubuntu-latest
+    outputs:
+      app-version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for better analysis
+
+      - name: Generate version
+        id: version
+        run: |
+          VERSION=$(git describe --tags --always --dirty)-$(date +%Y%m%d-%H%M%S)
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "Generated version: ${VERSION}"
+
+      - name: Cache dependencies
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.npm
+            ~/.m2
+          key: ${{ runner.os }}-deps-${{ hashFiles('**/requirements.txt', '**/package-lock.json', '**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-deps-
+
+  # ==========================================
+  # STAGE 2: Secret Detection
+  # ==========================================
+  secret-detection:
+    name: 🔐 Secret Detection
+    needs: checkout
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+      - name: Run TruffleHog
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --debug --only-verified
+
+      - name: Upload secret scan results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secret-scan-results
+          path: |
+            gitleaks-report.json
+            trufflehog-results.json
+
+  # ==========================================
+  # STAGE 3: Dependency Scanning
+  # ==========================================
+  dependency-scan:
+    name: 📚 Dependency Scanning
+    needs: checkout
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        scanner: [python, nodejs, multi-language]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: matrix.scanner == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Python - Safety Check
+        if: matrix.scanner == 'python'
+        run: |
+          pip install safety
+          find . -name "requirements*.txt" -exec safety check --file {} --json --output safety-report.json \; || true
+
+      - name: Python - pip-audit
+        if: matrix.scanner == 'python'
+        run: |
+          pip install pip-audit
+          find . -name "requirements*.txt" -exec pip-audit --require {} --format json --output pip-audit-report.json \; || true
+
+      - name: Set up Node.js
+        if: matrix.scanner == 'nodejs'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Node.js - npm audit
+        if: matrix.scanner == 'nodejs'
+        run: |
+          find . -name "package.json" -not -path "*/node_modules/*" -execdir npm audit --json > npm-audit-report.json \; || true
+
+      - name: Node.js - Snyk
+        if: matrix.scanner == 'nodejs'
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          if [ -n "$SNYK_TOKEN" ]; then
+            npm install -g snyk
+            find . -name "package.json" -not -path "*/node_modules/*" -execdir snyk test --json > snyk-report.json \; || true
+          fi
+
+      - name: OWASP Dependency-Check
+        if: matrix.scanner == 'multi-language'
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: 'DevSecOps-Pipeline'
+          path: '.'
+          format: 'JSON'
+          args: >
+            --enableRetired
+            --enableExperimental
+
+      - name: Upload dependency scan results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-scan-${{ matrix.scanner }}-results
+          path: |
+            *-report.json
+            dependency-check-report.json
+
+  # ==========================================
+  # STAGE 4: SAST (Static Application Security Testing)
+  # ==========================================
+  sast-scan:
+    name: 🔍 SAST Analysis
+    needs: checkout
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        tool: [semgrep, bandit, eslint, sonarqube]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Semgrep Scan
+        if: matrix.tool == 'semgrep'
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/owasp-top-ten
+            p/ci
+            p/default
+          generateSarif: true
+        env:
+          SEMGREP_RULES: security-tools/config/semgrep.yml
+
+      - name: Bandit Scan (Python)
+        if: matrix.tool == 'bandit'
+        run: |
+          pip install bandit[toml]
+          find . -type f -name "*.py" | xargs bandit -r -f json -o bandit-report.json -c security-tools/config/bandit.yml || true
+
+      - name: ESLint Security Scan (JavaScript/TypeScript)
+        if: matrix.tool == 'eslint'
+        run: |
+          if [ -f "package.json" ]; then
+            npm install -g eslint eslint-plugin-security eslint-plugin-no-secrets
+            find . -name "*.js" -o -name "*.ts" -o -name "*.jsx" -o -name "*.tsx" | \
+              xargs eslint -c security-tools/config/eslintrc.security.js -f json -o eslint-security-report.json || true
+          fi
+
+      - name: SonarQube Scan
+        if: matrix.tool == 'sonarqube'
+        uses: sonarsource/sonarqube-scan-action@master
+        continue-on-error: true
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Upload SAST results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-${{ matrix.tool }}-results
+          path: |
+            semgrep-results.sarif
+            bandit-report.json
+            eslint-security-report.json
+            .sonarqube/
+
+      - name: Upload to GitHub Security
+        if: always() && matrix.tool == 'semgrep'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep-results.sarif
+
+  # ==========================================
+  # STAGE 5: Build Container Images
+  # ==========================================
+  build-image:
+    name: 🐳 Build Container Image
+    needs: [secret-detection, dependency-scan, sast-scan]
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Save image for scanning
+        run: |
+          docker save ${{ steps.meta.outputs.tags }} | gzip > image.tar.gz
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-image
+          path: image.tar.gz
+          retention-days: 1
+
+  # ==========================================
+  # STAGE 6: Container Image Scanning
+  # ==========================================
+  container-scan:
+    name: 🛡️ Container Security Scan
+    needs: build-image
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        scanner: [trivy, grype]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: container-image
+
+      - name: Load Docker image
+        run: docker load < image.tar.gz
+
+      - name: Trivy vulnerability scan
+        if: matrix.scanner == 'trivy'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ needs.build-image.outputs.image-tag }}
+          format: 'json'
+          output: 'trivy-results.json'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          exit-code: '0'
+
+      - name: Trivy misconfiguration scan
+        if: matrix.scanner == 'trivy'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ needs.build-image.outputs.image-tag }}
+          scan-type: 'config'
+          format: 'json'
+          output: 'trivy-config-results.json'
+          exit-code: '0'
+
+      - name: Grype vulnerability scan
+        if: matrix.scanner == 'grype'
+        uses: anchore/scan-action@v3
+        with:
+          image: ${{ needs.build-image.outputs.image-tag }}
+          fail-build: false
+          output-format: json
+          output-file: grype-results.json
+
+      - name: Upload container scan results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-scan-${{ matrix.scanner }}-results
+          path: |
+            trivy-results.json
+            trivy-config-results.json
+            grype-results.json
+
+  # ==========================================
+  # STAGE 7: IaC Security Scanning
+  # ==========================================
+  iac-scan:
+    name: ⚙️ Infrastructure as Code Security
+    needs: checkout
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        scanner: [checkov, tfsec, kics, terrascan]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Checkov Scan
+        if: matrix.scanner == 'checkov'
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform,kubernetes,dockerfile,secrets
+          output_format: json
+          output_file_path: checkov-report.json
+          soft_fail: true
+          download_external_modules: true
+
+      - name: tfsec Scan
+        if: matrix.scanner == 'tfsec'
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: '.'
+          format: json
+          soft_fail: true
+          additional_args: --out tfsec-report.json
+
+      - name: KICS Scan
+        if: matrix.scanner == 'kics'
+        uses: checkmarx/kics-github-action@v1.7.0
+        with:
+          path: '.'
+          output_path: kics-results
+          output_formats: 'json,sarif'
+          exclude_paths: '.git,node_modules'
+          fail_on: high,critical
+          enable_comments: false
+
+      - name: Terrascan
+        if: matrix.scanner == 'terrascan'
+        uses: tenable/terrascan-action@main
+        with:
+          iac_type: 'all'
+          iac_version: 'v1'
+          policy_type: 'all'
+          only_warn: true
+          sarif_upload: false
+          non_recursive: false
+          iac_dir: '.'
+          verbose: true
+
+      - name: Upload IaC scan results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iac-scan-${{ matrix.scanner }}-results
+          path: |
+            checkov-report.json
+            tfsec-report.json
+            kics-results/
+            terrascan-results.xml
+
+  # ==========================================
+  # STAGE 8: SBOM Generation
+  # ==========================================
+  sbom-generation:
+    name: 📋 SBOM Generation
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: container-image
+
+      - name: Load Docker image
+        run: docker load < image.tar.gz
+
+      - name: Generate SBOM with Syft
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ needs.build-image.outputs.image-tag }}
+          format: cyclonedx-json
+          output-file: sbom-cyclonedx.json
+
+      - name: Generate SBOM with Trivy
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v $(pwd):/output \
+            aquasec/trivy image \
+            --format cyclonedx \
+            --output /output/sbom-trivy-cyclonedx.json \
+            ${{ needs.build-image.outputs.image-tag }}
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-reports
+          path: |
+            sbom-cyclonedx.json
+            sbom-trivy-cyclonedx.json
+
+  # ==========================================
+  # STAGE 9: Security Policy Enforcement
+  # ==========================================
+  security-gate:
+    name: 🚦 Security Policy Gate
+    needs: [secret-detection, dependency-scan, sast-scan, container-scan, iac-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download all scan results
+        uses: actions/download-artifact@v4
+        with:
+          path: scan-results
+
+      - name: Install dependencies
+        run: |
+          pip install jq pyyaml jinja2 requests
+
+      - name: Run policy enforcement
+        id: policy
+        run: |
+          python security-tools/scripts/policy-enforcement.py \
+            --scan-dir scan-results \
+            --policy-config security-tools/config/security-policy.yml \
+            --output policy-results.json
+
+      - name: Generate security report
+        run: |
+          python security-tools/scripts/report-aggregator.py \
+            --scan-dir scan-results \
+            --output security-report.html \
+            --format html
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            policy-results.json
+            security-report.html
+
+      - name: Check policy compliance
+        run: |
+          if [ -f policy-results.json ]; then
+            PASSED=$(jq -r '.passed' policy-results.json)
+            if [ "$PASSED" != "true" ]; then
+              echo "❌ Security policy checks failed!"
+              jq -r '.violations[]' policy-results.json
+              exit 1
+            fi
+            echo "✅ All security policy checks passed!"
+          fi
+
+  # ==========================================
+  # STAGE 10: Auto-Remediation & Ticketing
+  # ==========================================
+  auto-remediation:
+    name: 🔧 Auto-Remediation
+    needs: security-gate
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download scan results
+        uses: actions/download-artifact@v4
+        with:
+          path: scan-results
+
+      - name: Generate remediation suggestions
+        run: |
+          python security-tools/scripts/auto-remediation.py \
+            --scan-dir scan-results \
+            --output remediation-plan.json
+
+      - name: Create tickets for issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JIRA_URL: ${{ secrets.JIRA_URL }}
+          JIRA_USER: ${{ secrets.JIRA_USER }}
+          JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
+        run: |
+          python security-tools/scripts/ticket-creator.py \
+            --remediation-plan remediation-plan.json \
+            --create-github-issues \
+            --create-jira-tickets
+
+      - name: Upload remediation plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: remediation-plan
+          path: remediation-plan.json
+
+  # ==========================================
+  # STAGE 11: Notifications
+  # ==========================================
+  notify:
+    name: 📢 Send Notifications
+    needs: [security-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download security reports
+        uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: reports
+
+      - name: Send Slack notification
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          python notifications/slack-notifier.py \
+            --report reports/policy-results.json \
+            --status ${{ needs.security-gate.result }}
+
+      - name: Send email notification
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.SECURITY_EMAIL }}
+        run: |
+          python notifications/email-notifier.py \
+            --report reports/security-report.html \
+            --status ${{ needs.security-gate.result }}
+
+  # ==========================================
+  # STAGE 12: DAST (Dynamic Application Security Testing)
+  # ==========================================
+  dast-scan:
+    name: 🌐 DAST Scan
+    needs: [security-gate, build-image]
+    if: github.event.inputs.skip_dast != 'true' && needs.security-gate.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: container-image
+
+      - name: Load and run application
+        run: |
+          docker load < image.tar.gz
+          docker run -d -p 8080:8080 --name test-app ${{ needs.build-image.outputs.image-tag }}
+          sleep 10
+
+      - name: OWASP ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.10.0
+        with:
+          target: 'http://localhost:8080'
+          rules_file_name: 'security-tools/config/zap-rules.conf'
+          cmd_options: '-a -j -l WARN'
+
+      - name: OWASP ZAP Full Scan
+        uses: zaproxy/action-full-scan@v0.8.0
+        with:
+          target: 'http://localhost:8080'
+          rules_file_name: 'security-tools/config/zap-rules.conf'
+          cmd_options: '-a -j'
+          allow_issue_writing: false
+
+      - name: Nuclei Scan
+        uses: projectdiscovery/nuclei-action@main
+        with:
+          target: 'http://localhost:8080'
+          templates: 'security-tools/config/nuclei-templates'
+
+      - name: Upload DAST results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-results
+          path: |
+            zap-baseline-report.html
+            zap-full-scan-report.html
+            nuclei-results.json
+
+      - name: Cleanup
+        if: always()
+        run: docker stop test-app && docker rm test-app
+
+  # ==========================================
+  # STAGE 13: Deploy (with approval gate)
+  # ==========================================
+  deploy:
+    name: 🚀 Deploy to Environment
+    needs: [security-gate, dast-scan]
+    if: github.ref == 'refs/heads/main' && needs.security-gate.result == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://production.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: container-image
+
+      - name: Load and push final image
+        run: |
+          docker load < image.tar.gz
+          docker push ${{ needs.build-image.outputs.image-tag }}
+
+      - name: Deploy to Kubernetes
+        run: |
+          # kubectl apply -f examples/infrastructure/kubernetes/
+          echo "Deployment would happen here"
+
+      - name: Verify deployment
+        run: |
+          echo "Deployment verification would happen here"
+
+      - name: Post-deployment DAST
+        run: |
+          echo "Post-deployment security validation would happen here"
+
+  # ==========================================
+  # STAGE 14: Store Results in Dashboard
+  # ==========================================
+  store-metrics:
+    name: 📊 Store Security Metrics
+    needs: [security-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-results
+
+      - name: Store in dashboard database
+        env:
+          DASHBOARD_API_URL: ${{ secrets.DASHBOARD_API_URL }}
+          DASHBOARD_API_KEY: ${{ secrets.DASHBOARD_API_KEY }}
+        run: |
+          python security-tools/scripts/store-metrics.py \
+            --results-dir all-results \
+            --pipeline-run ${{ github.run_id }} \
+            --commit-sha ${{ github.sha }} \
+            --branch ${{ github.ref_name }}

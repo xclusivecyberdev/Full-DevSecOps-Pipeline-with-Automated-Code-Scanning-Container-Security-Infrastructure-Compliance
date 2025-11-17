@@ -1,0 +1,296 @@
+# Security Policy Configuration
+# Defines security gates and thresholds for deployment
+
+version: "1.0"
+
+# Global security gate settings
+security_gate:
+  enabled: true
+  fail_on_policy_violation: true
+  generate_reports: true
+  notify_on_failure: true
+
+# Vulnerability thresholds
+vulnerability_policy:
+  # Maximum allowed vulnerabilities by severity
+  max_critical: 0
+  max_high: 0
+  max_medium: 10
+  max_low: 50
+
+  # Age thresholds (in days) - fail if vulnerabilities are older than these thresholds
+  max_age_critical: 0    # Must be fixed immediately
+  max_age_high: 7        # Must be fixed within a week
+  max_age_medium: 30     # Must be fixed within a month
+  max_age_low: 90        # Should be fixed within 3 months
+
+  # CVSS score thresholds
+  max_cvss_score: 9.0    # Fail if any vulnerability has CVSS > 9.0
+  min_cvss_score: 0.0    # Minimum score to report
+
+# Secret detection policy
+secrets_policy:
+  # Fail on any detected secrets
+  fail_on_secrets: true
+
+  # Allowed patterns (regex)
+  allowed_patterns:
+    - "^EXAMPLE_.*"      # Example credentials
+    - "^TEST_.*"         # Test credentials
+    - "^PLACEHOLDER_.*"  # Placeholder values
+
+  # Secret types to check
+  check_types:
+    - aws_access_key
+    - aws_secret_key
+    - github_token
+    - gitlab_token
+    - slack_token
+    - google_api_key
+    - jwt_token
+    - private_key
+    - password
+    - api_key
+    - connection_string
+    - database_url
+
+# Dependency policy
+dependency_policy:
+  # Fail on outdated dependencies
+  fail_on_outdated: false
+
+  # Maximum age for dependencies (in days)
+  max_dependency_age: 365
+
+  # License compliance
+  allowed_licenses:
+    - MIT
+    - Apache-2.0
+    - BSD-2-Clause
+    - BSD-3-Clause
+    - ISC
+    - CC0-1.0
+    - Unlicense
+
+  denied_licenses:
+    - GPL-3.0
+    - AGPL-3.0
+    - LGPL-3.0
+    - SSPL-1.0
+    - Commons-Clause
+
+# SAST policy
+sast_policy:
+  # Maximum findings by severity
+  max_critical: 0
+  max_high: 0
+  max_medium: 5
+  max_low: 20
+
+  # CWE categories to fail on
+  critical_cwes:
+    - "CWE-89"   # SQL Injection
+    - "CWE-79"   # XSS
+    - "CWE-78"   # OS Command Injection
+    - "CWE-22"   # Path Traversal
+    - "CWE-94"   # Code Injection
+    - "CWE-611"  # XXE
+    - "CWE-798"  # Hard-coded Credentials
+    - "CWE-502"  # Deserialization
+    - "CWE-918"  # SSRF
+    - "CWE-352"  # CSRF
+
+  # Ignore findings with these CWE IDs
+  ignored_cwes: []
+
+# Container security policy
+container_policy:
+  # Image scanning
+  max_critical_vulns: 0
+  max_high_vulns: 0
+  max_medium_vulns: 10
+
+  # Image configuration
+  require_non_root_user: true
+  require_read_only_root_fs: true
+  disallow_privileged: true
+  require_security_context: true
+
+  # Base image policies
+  allowed_base_images:
+    - "alpine"
+    - "distroless"
+    - "ubuntu"
+    - "debian"
+    - "python"
+    - "node"
+
+  # Disallowed packages/binaries
+  disallowed_packages:
+    - "telnet"
+    - "ftp"
+    - "netcat"
+    - "nmap"
+
+  # Maximum image age (in days)
+  max_image_age: 30
+
+  # Maximum image size (in MB)
+  max_image_size: 500
+
+# IaC security policy
+iac_policy:
+  # Maximum findings by severity
+  max_critical: 0
+  max_high: 0
+  max_medium: 5
+  max_low: 20
+
+  # Terraform-specific policies
+  terraform:
+    require_encryption_at_rest: true
+    require_encryption_in_transit: true
+    disallow_public_access: true
+    require_mfa_delete: true
+    require_versioning: true
+    require_logging: true
+    require_backup: true
+    disallow_wildcard_principals: true
+    require_kms_encryption: true
+    require_vpc_flow_logs: true
+
+  # Kubernetes-specific policies
+  kubernetes:
+    disallow_privileged_containers: true
+    disallow_host_network: true
+    disallow_host_pid: true
+    disallow_host_ipc: true
+    require_security_context: true
+    require_resource_limits: true
+    require_resource_requests: true
+    require_liveness_probe: true
+    require_readiness_probe: true
+    disallow_default_service_account: true
+    require_network_policies: true
+    disallow_automount_service_account_token: true
+    require_pod_security_policy: true
+
+  # Security group policies
+  security_groups:
+    disallow_ssh_from_internet: true      # 0.0.0.0/0:22
+    disallow_rdp_from_internet: true      # 0.0.0.0/0:3389
+    disallow_all_traffic_from_internet: true  # 0.0.0.0/0:*
+    require_description: true
+
+# DAST policy
+dast_policy:
+  # OWASP ZAP thresholds
+  max_critical: 0
+  max_high: 0
+  max_medium: 3
+  max_low: 10
+
+  # Specific vulnerability checks
+  check_xss: true
+  check_sql_injection: true
+  check_csrf: true
+  check_ssl_tls: true
+  check_headers: true
+  check_cookies: true
+  check_authentication: true
+  check_authorization: true
+  check_session_management: true
+
+  # Required security headers
+  required_headers:
+    - "Strict-Transport-Security"
+    - "X-Content-Type-Options"
+    - "X-Frame-Options"
+    - "X-XSS-Protection"
+    - "Content-Security-Policy"
+    - "Referrer-Policy"
+    - "Permissions-Policy"
+
+# SBOM policy
+sbom_policy:
+  # Require SBOM generation
+  require_sbom: true
+
+  # SBOM format
+  format: "cyclonedx"
+
+  # SBOM validation
+  validate_licenses: true
+  validate_dependencies: true
+  track_vulnerabilities: true
+
+# Compliance frameworks
+compliance:
+  frameworks:
+    - "OWASP Top 10"
+    - "CIS Benchmarks"
+    - "PCI DSS"
+    - "NIST 800-53"
+    - "SOC 2"
+    - "HIPAA"
+    - "GDPR"
+
+  # Compliance reporting
+  generate_compliance_report: true
+
+# Remediation policy
+remediation:
+  # Auto-create tickets
+  auto_create_tickets: true
+
+  # Ticket priorities based on severity
+  ticket_priority:
+    critical: "P0"
+    high: "P1"
+    medium: "P2"
+    low: "P3"
+
+  # SLA for remediation (in days)
+  remediation_sla:
+    critical: 1
+    high: 7
+    medium: 30
+    low: 90
+
+# Notification settings
+notifications:
+  # Channels to notify
+  channels:
+    - slack
+    - email
+    - github_issues
+    - jira
+
+  # When to notify
+  notify_on_failure: true
+  notify_on_success: false
+  notify_on_warning: true
+
+  # Who to notify
+  security_team:
+    - "security@example.com"
+
+  development_team:
+    - "dev@example.com"
+
+# Exemptions and exceptions
+exemptions:
+  # Allow specific CVEs to be exempted (with justification)
+  allowed_cves: []
+
+  # Allow specific files/paths to be exempted from scans
+  exempted_paths:
+    - "test/**"
+    - "examples/**"
+    - "docs/**"
+
+  # Exemption expiry (in days)
+  exemption_expiry: 90
+
+  # Require approval for exemptions
+  require_approval: true

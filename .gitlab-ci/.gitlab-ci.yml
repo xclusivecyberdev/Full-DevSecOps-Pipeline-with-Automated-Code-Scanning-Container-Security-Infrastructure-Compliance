@@ -1,0 +1,400 @@
+stages:
+  - checkout
+  - secrets
+  - dependencies
+  - sast
+  - build
+  - container-scan
+  - iac-scan
+  - sbom
+  - security-gate
+  - dast
+  - deploy
+  - notify
+
+variables:
+  REGISTRY: $CI_REGISTRY
+  IMAGE_NAME: $CI_REGISTRY_IMAGE
+  SECURITY_GATE_ENABLED: "true"
+  MAX_CRITICAL_VULNS: "0"
+  MAX_HIGH_VULNS: "5"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+
+# ==========================================
+# Global configurations
+# ==========================================
+default:
+  image: ubuntu:22.04
+  before_script:
+    - apt-get update -qq
+
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - .cache/pip
+    - .npm
+    - node_modules/
+
+# ==========================================
+# STAGE 1: Checkout & Setup
+# ==========================================
+checkout:
+  stage: checkout
+  script:
+    - echo "Checking out code..."
+    - git fetch --tags
+    - export APP_VERSION=$(git describe --tags --always --dirty)-$(date +%Y%m%d-%H%M%S)
+    - echo "APP_VERSION=$APP_VERSION" >> build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+
+# ==========================================
+# STAGE 2: Secret Detection
+# ==========================================
+secret-detection:gitleaks:
+  stage: secrets
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --verbose --report-path gitleaks-report.json || true
+  artifacts:
+    paths:
+      - gitleaks-report.json
+    expire_in: 30 days
+    when: always
+
+secret-detection:trufflehog:
+  stage: secrets
+  image: trufflesecurity/trufflehog:latest
+  script:
+    - trufflehog filesystem . --json > trufflehog-report.json || true
+  artifacts:
+    paths:
+      - trufflehog-report.json
+    expire_in: 30 days
+    when: always
+
+# ==========================================
+# STAGE 3: Dependency Scanning
+# ==========================================
+dependency-scan:python:
+  stage: dependencies
+  image: python:3.11
+  script:
+    - pip install safety pip-audit
+    - find . -name "requirements*.txt" -exec safety check --file {} --json --output safety-report.json \; || true
+    - find . -name "requirements*.txt" -exec pip-audit --require {} --format json --output pip-audit-report.json \; || true
+  artifacts:
+    paths:
+      - safety-report.json
+      - pip-audit-report.json
+    expire_in: 30 days
+    when: always
+
+dependency-scan:nodejs:
+  stage: dependencies
+  image: node:20
+  script:
+    - |
+      if [ -f "package.json" ]; then
+        npm audit --json > npm-audit-report.json || true
+      fi
+  artifacts:
+    paths:
+      - npm-audit-report.json
+    expire_in: 30 days
+    when: always
+
+dependency-scan:owasp:
+  stage: dependencies
+  image: owasp/dependency-check:latest
+  script:
+    - /usr/share/dependency-check/bin/dependency-check.sh
+        --project "DevSecOps-Pipeline"
+        --scan .
+        --format JSON
+        --out dependency-check-report.json
+        --enableRetired
+        --enableExperimental || true
+  artifacts:
+    paths:
+      - dependency-check-report.json
+    expire_in: 30 days
+    when: always
+
+# ==========================================
+# STAGE 4: SAST
+# ==========================================
+sast:semgrep:
+  stage: sast
+  image: returntocorp/semgrep:latest
+  script:
+    - semgrep scan --config=p/security-audit --config=p/owasp-top-ten --json --output semgrep-report.json || true
+  artifacts:
+    paths:
+      - semgrep-report.json
+    expire_in: 30 days
+    when: always
+
+sast:bandit:
+  stage: sast
+  image: python:3.11
+  script:
+    - pip install bandit[toml]
+    - find . -type f -name "*.py" | xargs bandit -r -f json -o bandit-report.json || true
+  artifacts:
+    paths:
+      - bandit-report.json
+    expire_in: 30 days
+    when: always
+
+sast:eslint:
+  stage: sast
+  image: node:20
+  script:
+    - |
+      if [ -f "package.json" ]; then
+        npm install -g eslint eslint-plugin-security eslint-plugin-no-secrets
+        find . -name "*.js" -o -name "*.ts" -o -name "*.jsx" -o -name "*.tsx" | \
+          xargs eslint -f json -o eslint-security-report.json || true
+      fi
+  artifacts:
+    paths:
+      - eslint-security-report.json
+    expire_in: 30 days
+    when: always
+
+# ==========================================
+# STAGE 5: Build Container
+# ==========================================
+build-image:
+  stage: build
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $IMAGE_NAME:$CI_COMMIT_SHA .
+    - docker save $IMAGE_NAME:$CI_COMMIT_SHA | gzip > image.tar.gz
+  artifacts:
+    paths:
+      - image.tar.gz
+    expire_in: 1 day
+  dependencies:
+    - secret-detection:gitleaks
+    - secret-detection:trufflehog
+    - dependency-scan:python
+    - dependency-scan:nodejs
+    - sast:semgrep
+    - sast:bandit
+
+# ==========================================
+# STAGE 6: Container Scanning
+# ==========================================
+container-scan:trivy:
+  stage: container-scan
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker load < image.tar.gz
+    - apk add --no-cache curl
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    - trivy image --format json --output trivy-report.json $IMAGE_NAME:$CI_COMMIT_SHA || true
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 30 days
+    when: always
+  dependencies:
+    - build-image
+
+container-scan:grype:
+  stage: container-scan
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker load < image.tar.gz
+    - apk add --no-cache curl
+    - curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
+    - grype $IMAGE_NAME:$CI_COMMIT_SHA -o json > grype-report.json || true
+  artifacts:
+    paths:
+      - grype-report.json
+    expire_in: 30 days
+    when: always
+  dependencies:
+    - build-image
+
+# ==========================================
+# STAGE 7: IaC Scanning
+# ==========================================
+iac-scan:checkov:
+  stage: iac-scan
+  image: bridgecrew/checkov:latest
+  script:
+    - checkov -d . --framework terraform kubernetes dockerfile secrets -o json > checkov-report.json || true
+  artifacts:
+    paths:
+      - checkov-report.json
+    expire_in: 30 days
+    when: always
+
+iac-scan:tfsec:
+  stage: iac-scan
+  image: aquasec/tfsec:latest
+  script:
+    - tfsec . --format json --out tfsec-report.json || true
+  artifacts:
+    paths:
+      - tfsec-report.json
+    expire_in: 30 days
+    when: always
+
+iac-scan:kics:
+  stage: iac-scan
+  image: checkmarx/kics:latest
+  script:
+    - kics scan -p . -o kics-results --output-name kics-report --report-formats json || true
+  artifacts:
+    paths:
+      - kics-results/
+    expire_in: 30 days
+    when: always
+
+# ==========================================
+# STAGE 8: SBOM Generation
+# ==========================================
+sbom-generation:
+  stage: sbom
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker load < image.tar.gz
+    - apk add --no-cache curl
+    - curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+    - syft $IMAGE_NAME:$CI_COMMIT_SHA -o cyclonedx-json > sbom-cyclonedx.json
+  artifacts:
+    paths:
+      - sbom-cyclonedx.json
+    expire_in: 30 days
+  dependencies:
+    - build-image
+
+# ==========================================
+# STAGE 9: Security Gate
+# ==========================================
+security-gate:
+  stage: security-gate
+  image: python:3.11
+  script:
+    - pip install jq pyyaml jinja2 requests
+    - python security-tools/scripts/policy-enforcement.py --scan-dir . --output policy-results.json
+    - python security-tools/scripts/report-aggregator.py --scan-dir . --output security-report.html --format html
+    - |
+      if [ -f policy-results.json ]; then
+        PASSED=$(cat policy-results.json | jq -r '.passed')
+        if [ "$PASSED" != "true" ]; then
+          echo "❌ Security policy checks failed!"
+          cat policy-results.json | jq -r '.violations[]'
+          exit 1
+        fi
+        echo "✅ All security policy checks passed!"
+      fi
+  artifacts:
+    paths:
+      - policy-results.json
+      - security-report.html
+    expire_in: 30 days
+    when: always
+  dependencies:
+    - secret-detection:gitleaks
+    - secret-detection:trufflehog
+    - dependency-scan:python
+    - dependency-scan:nodejs
+    - dependency-scan:owasp
+    - sast:semgrep
+    - sast:bandit
+    - sast:eslint
+    - container-scan:trivy
+    - container-scan:grype
+    - iac-scan:checkov
+    - iac-scan:tfsec
+    - iac-scan:kics
+
+# ==========================================
+# STAGE 10: DAST
+# ==========================================
+dast:zap:
+  stage: dast
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker load < image.tar.gz
+    - docker run -d -p 8080:8080 --name test-app $IMAGE_NAME:$CI_COMMIT_SHA
+    - sleep 10
+    - docker run --network host -v $(pwd):/zap/wrk:rw -t owasp/zap2docker-stable zap-baseline.py -t http://localhost:8080 -r zap-report.html || true
+    - docker stop test-app && docker rm test-app
+  artifacts:
+    paths:
+      - zap-report.html
+    expire_in: 30 days
+    when: always
+  dependencies:
+    - build-image
+    - security-gate
+  only:
+    - main
+    - develop
+
+# ==========================================
+# STAGE 11: Deploy
+# ==========================================
+deploy:production:
+  stage: deploy
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker load < image.tar.gz
+    - docker tag $IMAGE_NAME:$CI_COMMIT_SHA $IMAGE_NAME:latest
+    - docker push $IMAGE_NAME:$CI_COMMIT_SHA
+    - docker push $IMAGE_NAME:latest
+    - echo "Deploying to production..."
+  dependencies:
+    - build-image
+    - security-gate
+    - dast:zap
+  only:
+    - main
+  when: manual
+  environment:
+    name: production
+    url: https://production.example.com
+
+# ==========================================
+# STAGE 12: Notifications
+# ==========================================
+notify:slack:
+  stage: notify
+  image: python:3.11
+  script:
+    - pip install requests
+    - python notifications/slack-notifier.py --report policy-results.json --status $CI_JOB_STATUS
+  dependencies:
+    - security-gate
+  when: always
+
+notify:email:
+  stage: notify
+  image: python:3.11
+  script:
+    - pip install requests
+    - python notifications/email-notifier.py --report security-report.html --status $CI_JOB_STATUS
+  dependencies:
+    - security-gate
+  when: always
